@@ -45,6 +45,19 @@ const fail = (message) => {
 }
 const section = (title) => console.log(`\n${title}`)
 
+// npm@10 gets a private prefix that outlives the per-host install loops. These
+// are declared up here because the loops below run while the module is still
+// evaluating, before the helpers at the bottom are reached.
+let npm10Cli
+let npm10Dir
+let npm10Tried = false
+
+// Temp checkouts are cleaned as they go; this one is removed on the way out,
+// including on failure.
+process.on("exit", () => {
+  if (npm10Dir) rmSync(npm10Dir, { recursive: true, force: true })
+})
+
 /** Runs a command through the shell, returning stdout; throws with stderr on failure. */
 function run(command, options = {}) {
   return execSync(command, {
@@ -233,10 +246,18 @@ console.log(`release-check passed for ${pkg.name}@${pkg.version}`)
 // helpers
 
 function installTarball(dir, file) {
-  const attempts = [
-    { command: `npx --yes npm@10 install "${file}" --strict-peer-deps --no-audit --no-fund`, npm: "10" },
-    { command: `npm install "${file}" --strict-peer-deps --no-audit --no-fund`, npm: "local" },
-  ]
+  const attempts = []
+  const npm10 = managedNpm10()
+  if (npm10) {
+    // Run npm@10 by path, not through `npx`: npx would park npm@10 inside the
+    // consumer dir, and installing the tarball there prunes that unlisted
+    // folder, so npm would delete itself mid-install and die with MODULE_NOT_FOUND.
+    attempts.push({
+      command: `"${process.execPath}" "${npm10}" install "${file}" --strict-peer-deps --no-audit --no-fund`,
+      npm: "10",
+    })
+  }
+  attempts.push({ command: `npm install "${file}" --strict-peer-deps --no-audit --no-fund`, npm: "local" })
   for (const attempt of attempts) {
     try {
       run(attempt.command, { cwd: dir })
@@ -250,10 +271,31 @@ function installTarball(dir, file) {
         warn(`npm@10 unavailable (${firstLine(output, /error/)}), retrying with the local npm`)
         continue
       }
-      return { code: 1, reason: firstLine(output, /error/), npm: attempt.npm }
+      return { code: 1, reason: firstLine(output, /error|Cannot find module|MODULE_NOT_FOUND/), npm: attempt.npm }
     }
   }
   return { code: 1, reason: "no npm could run the install", npm: "none" }
+}
+
+/**
+ * npm@10 in a prefix of its own, installed once per run. Returns the CLI path,
+ * or undefined when it cannot be installed (offline, registry hiccup), in which
+ * case the caller falls back to the local npm.
+ */
+function managedNpm10() {
+  if (npm10Tried) return npm10Cli
+  npm10Tried = true
+  const dir = mkdtempSync(join(tmpdir(), "release-check-npm-"))
+  npm10Dir = dir
+  try {
+    run(`npm install --no-audit --no-fund --ignore-scripts --prefix "${dir}" npm@10`, { cwd: root })
+    const cli = join(dir, "node_modules", "npm", "bin", "npm-cli.js")
+    if (!existsSync(cli)) throw new Error("npm@10 installed without bin/npm-cli.js")
+    npm10Cli = cli
+  } catch (error) {
+    warn(`could not install npm@10 in a private prefix: ${firstLine(String(error.stdout ?? error.message), /error|Cannot|E404/)}`)
+  }
+  return npm10Cli
 }
 
 function firstLine(output, pattern) {
