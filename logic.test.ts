@@ -1,7 +1,7 @@
 import assert from "node:assert/strict"
 import { mkdirSync, mkdtempSync, symlinkSync } from "node:fs"
 import { tmpdir } from "node:os"
-import { join } from "node:path"
+import { join, resolve } from "node:path"
 import { test } from "node:test"
 
 import {
@@ -14,6 +14,7 @@ import {
   isInside,
   parseConfig,
   parseYaml,
+  projectRoot,
   staticPrefix,
   type Config,
 } from "./logic.ts"
@@ -33,8 +34,20 @@ function config(overrides: Partial<Config> = {}): Config {
   }
 }
 
-function decide(action: string, resources: string[], overrides: Partial<Config> = {}, isGitRepo = true) {
-  return evaluate({ cwd: CWD, isGitRepo, config: config(overrides), request: { action, resources } })
+function decide(
+  action: string,
+  resources: string[],
+  overrides: Partial<Config> = {},
+  isGitRepo = true,
+  root?: string,
+) {
+  return evaluate({
+    cwd: CWD,
+    isGitRepo,
+    projectRoot: root,
+    config: config(overrides),
+    request: { action, resources },
+  })
 }
 
 test("parseYaml reads scalars, lists, comments and quotes", () => {
@@ -111,15 +124,110 @@ test("isInside matches the folder and its children only when asked", () => {
 
 test("isGitRepository walks up to the repository root", () => {
   const seen: string[] = []
-  const exists = (path: string) => {
-    seen.push(path)
-    return path.toLowerCase().endsWith("myproject\\.git")
+  const probe = {
+    exists: (path: string) => {
+      seen.push(path)
+      return path.toLowerCase().endsWith("myproject\\.git")
+    },
+    read: () => {
+      throw new Error("a .git folder is not readable")
+    },
   }
 
-  assert.equal(isGitRepository(CWD, exists), true)
-  assert.equal(isGitRepository("C:\\GITHUB\\myProject\\src", exists), true)
-  assert.equal(isGitRepository("C:\\GITHUB\\other\\src", exists), false)
+  assert.equal(isGitRepository(CWD, probe), true)
+  assert.equal(isGitRepository("C:\\GITHUB\\myProject\\src", probe), true)
+  assert.equal(isGitRepository("C:\\GITHUB\\other\\src", probe), false)
   assert.ok(seen.length > 0)
+})
+
+test("projectRoot finds the checkout that holds .git", () => {
+  const probe = {
+    exists: (path: string) => path.toLowerCase().endsWith("myproject\\.git"),
+    read: () => {
+      throw new Error("a .git folder is not readable")
+    },
+  }
+
+  const expected = resolve(CWD)
+  assert.equal(projectRoot(CWD, probe), expected)
+  assert.equal(projectRoot("C:\\GITHUB\\myProject\\src\\deep", probe), expected)
+  assert.equal(projectRoot("C:\\GITHUB\\other", probe), undefined)
+})
+
+test("projectRoot reads the gitdir pointer of a linked worktree", () => {
+  const probe = {
+    exists: (path: string) => path.toLowerCase().endsWith("qbox-ui\\.git"),
+    read: () => "gitdir: C:/GITHUB/opencode-parlance/.git/worktrees/qbox-ui\n",
+  }
+
+  const root = projectRoot("C:\\GITHUB\\opencode-parlance-wt\\qbox-ui", probe)
+  assert.ok(root !== undefined)
+  assert.match(root.replaceAll("\\", "/").toLowerCase(), /opencode-parlance$/)
+})
+
+test("a worktree session is judged against its main project", () => {
+  const worktreeCwd = "C:\\GITHUB\\opencode-parlance-wt\\qbox-ui"
+  const root = "C:\\GITHUB\\opencode-parlance"
+
+  const inWorktree = evaluate({
+    cwd: worktreeCwd,
+    isGitRepo: true,
+    projectRoot: root,
+    config: config(),
+    request: { action: "edit", resources: ["C:\\GITHUB\\opencode-parlance-wt\\qbox-ui\\a.ts"] },
+  })
+  assert.equal(inWorktree.allow, true, "the whole work folder is allowed, not `qbox-ui-wt`")
+
+  const inProject = evaluate({
+    cwd: worktreeCwd,
+    isGitRepo: true,
+    projectRoot: root,
+    config: config(),
+    request: { action: "read", resources: ["C:\\GITHUB\\opencode-parlance\\src\\a.ts"] },
+  })
+  assert.equal(inProject.allow, true)
+
+  const elsewhere = evaluate({
+    cwd: worktreeCwd,
+    isGitRepo: true,
+    projectRoot: root,
+    config: config(),
+    request: { action: "read", resources: ["C:\\GITHUB\\qbox-ui-wt\\a.ts"] },
+  })
+  assert.equal(elsewhere.allow, false)
+})
+
+test("a wildcard-only resource is judged against the session folder", () => {
+  assert.equal(decide("external_directory", ["*"]).allow, true)
+  assert.equal(decide("external_directory", ["**"]).allow, true)
+  const outside = evaluate({
+    cwd: "C:\\Windows\\Temp\\somewhere",
+    isGitRepo: false,
+    config: config(),
+    request: { action: "external_directory", resources: ["*"] },
+  })
+  assert.equal(outside.allow, false)
+  assert.match(outside.reason, /not a git repository/)
+})
+
+test("extra folders resolve against the project root, not the session folder", () => {
+  const extra = { extraFolders: [".scratch"] }
+  const root = "C:\\GITHUB\\myProject"
+
+  assert.equal(
+    decide("edit", ["C:\\GITHUB\\myProject\\.scratch\\a.txt"], extra, true, root).allow,
+    true,
+  )
+  assert.equal(
+    decide(
+      "edit",
+      ["C:\\GITHUB\\opencode-parlance-wt\\qbox-ui\\.scratch\\a.txt"],
+      extra,
+      true,
+      root,
+    ).allow,
+    false,
+  )
 })
 
 test("sibling work folder and its subfolders are approved", () => {
@@ -134,9 +242,9 @@ test("a non-git session folder blocks everything", () => {
   assert.match(decision.reason, /not a git repository/)
 })
 
-test("sibling folders with another name, or the project itself, are not approved", () => {
+test("the project folder and its work folder are approved, other siblings are not", () => {
+  assert.equal(decide("edit", ["C:\\GITHUB\\myProject\\a.ts"]).allow, true)
   assert.equal(decide("edit", ["C:\\GITHUB\\myProject-other\\a.ts"]).allow, false)
-  assert.equal(decide("edit", ["C:\\GITHUB\\myProject\\a.ts"]).allow, false)
   assert.equal(decide("edit", ["C:\\GITHUB\\myProject-wt\\..\\secret.txt"]).allow, false)
 })
 
@@ -179,9 +287,10 @@ test("empty resources are never auto-approved", () => {
 
 test("allowedRoots honours the configured suffix", () => {
   const roots = allowedRoots(CWD, config({ suffix: "-worktree", extraFolders: ["C:\\temp"] }))
-  assert.equal(roots.length, 2)
-  assert.match(roots[0]!.path.replaceAll("\\", "/").toLowerCase(), /myproject-worktree$/)
-  assert.equal(roots[1]!.includeSelf, true)
+  assert.equal(roots.length, 3)
+  assert.equal(roots[0]!.path.replaceAll("\\", "/").toLowerCase(), "c:/github/myproject")
+  assert.match(roots[1]!.path.replaceAll("\\", "/").toLowerCase(), /myproject-worktree$/)
+  assert.equal(roots[2]!.includeSelf, true)
 })
 
 test("the active notice explains the rule, the config and how to be quieter", () => {

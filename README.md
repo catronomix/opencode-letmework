@@ -5,9 +5,9 @@
 [![node](https://img.shields.io/node/v/@catronomix/opencode-letmework?cacheSeconds=3600)](https://nodejs.org)
 
 An OpenCode plugin that makes work folders boring: when an action only touches a
-project's **sibling work folder** (`../<project>-wt`, plus a few folders you
-list), the permission prompt answers itself after a short delay instead of
-blocking the agent.
+project's **own tree or its sibling work folder** (`../<project>-wt`, plus a few
+folders you list), the permission prompt answers itself after a short delay
+instead of blocking the agent.
 
 The delay is the point. The prompt is published normally, stays visible for
 `waitseconds`, and is only auto-approved if nobody answered it by then — so a
@@ -16,10 +16,10 @@ user who is watching can still reject the action.
 > **This is a limited YOLO mode.** It answers permission prompts without you
 > looking, and by default it *saves* those answers so the same folder stops
 > prompting. It is only as safe as the folders you allow: the defaults are
-> deliberately narrow (git repositories, sibling work folder only), but adding
-> `C:\` or `/` to `extra-folders` is effectively turning permissions off.
-> Nobody reviews an auto-approved edit. Read the config comments before you
-> widen anything.
+> deliberately narrow (git repositories, the project and its sibling work folder
+> only), but adding `C:\` or `/` to `extra-folders` is effectively turning
+> permissions off. Nobody reviews an auto-approved edit. Read the config
+> comments before you widen anything.
 
 ## Installing does nothing until you configure it
 
@@ -61,8 +61,11 @@ A permission request is auto-approved only when **all** checks pass:
 
 1. **The session folder is a git repository.** Detected by walking up from the
    session directory for a `.git` entry (file or folder, so worktrees count).
+   For a linked worktree, the `.git` file's `gitdir:` pointer is followed to the
+   main repository, which is what the allowlist anchors to.
 2. **Every target lives in an allowed folder:**
-   - the sibling work folder `../<session folder><suffix>` and anything below it
+   - the project root and anything below it, or
+   - the sibling work folder `<project-root><suffix>` and anything below it
      (`c:\GITHUB\myProject` → `c:\GITHUB\myProject-wt`), or
    - anything below a folder in `extra-folders`, or
    - anything **strictly below** a folder in `create-and-use` — those folders may
@@ -71,10 +74,14 @@ A permission request is auto-approved only when **all** checks pass:
    command text (`shell`) never matches a path rule.
 4. **Resources are path-shaped.** Globs are judged on their literal prefix
    (`C:\temp\**\*.ts` is fine, `C:\GITHUB\proj-*\x` is not), and a resource that
-   climbs out with `..` is never approved.
+   climbs out with `..` is never approved. A wildcard with no prefix at all
+   (`*`, `**`) carries no path of its own, so it is judged against the session
+   folder — covered inside the project, left to you outside it.
 
-Anything else — no git repo, a different sibling, the project folder itself, an
-unlisted action — behaves exactly as before: the prompt waits for you.
+Anything else — no git repo, a different sibling, an unlisted action — behaves
+exactly as before: the prompt waits for you. Because the allowlist is anchored to
+the project root, a session started inside `<project>-wt\<task>` is covered for
+the whole project and work folder, not just a hypothetical `task-wt`.
 
 ## Config
 
@@ -103,11 +110,12 @@ notice: once
 
 - `waitseconds` — grace period before auto-approval (0 approves immediately,
   capped at 600).
-- `suffix` — appended to the session folder's name to build the work folder.
+- `suffix` — appended to the project root's name to build the work folder.
 - `extra-folders` — folders and everything below them; absolute or relative to
-  the session folder. Empty by default.
+  the project root (the session folder when there is no git root). Empty by
+  default.
 - `create-and-use` — folders whose subfolders are allowed while the folder itself
-  is not. Empty by default.
+  is not, resolved the same way. Empty by default.
 - `actions` — permission actions eligible for auto-approval. Defaults to `read`,
   `edit`, `write`, `external_directory`. Narrow it (e.g. `read` only) to stay in
   the loop for edits.

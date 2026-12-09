@@ -11,6 +11,7 @@ import {
   inactiveNotice,
   isGitRepository,
   parseConfig,
+  projectRoot,
   type Config,
   type PermissionRequest,
 } from "./logic.ts"
@@ -215,9 +216,13 @@ export default definePlugin({
         return
       }
 
+      const root = projectRoot(cwd)
       const decision = evaluate({
         cwd,
+        // A worktree checkout is a repository too; the root just tells the
+        // allowlist which project to anchor to.
         isGitRepo: isGitRepository(cwd),
+        projectRoot: root,
         config: loaded.config,
         request,
       })

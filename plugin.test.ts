@@ -196,13 +196,13 @@ test("waits out the configured delay", async () => {
   assert.equal(replies.length, 1)
 })
 
-test("does nothing outside the work folder", async () => {
+test("does nothing outside the project and its work folder", async () => {
   const directory = workspace("waitseconds: 0\n")
   const request = {
     id: "per_4",
     sessionID: "ses_4",
     action: "edit",
-    resources: [join(directory, "src", "a.ts")],
+    resources: [join(directory + "-other", "src", "a.ts")],
   }
   const { ctx, replies, notices } = harness({
     config: join(directory, "config.yaml"),
@@ -217,6 +217,32 @@ test("does nothing outside the work folder", async () => {
 
   assert.equal(replies.length, 0)
   assert.equal(notices.length, 0, "a kept prompt needs no explanation")
+})
+
+test("a session inside the work folder is judged against the project root", async () => {
+  const project = workspace("waitseconds: 0\n")
+  const worktree = join(project + "-wt", "task-1")
+  mkdirSync(worktree, { recursive: true })
+  writeFileSync(join(worktree, ".git"), `gitdir: ${join(project, ".git", "worktrees", "task-1")}\n`)
+
+  const request = {
+    id: "per_wt",
+    sessionID: "ses_wt",
+    action: "edit",
+    resources: [join(project, "src", "a.ts"), "*"],
+  }
+  const { ctx, replies } = harness({
+    config: join(project, "config.yaml"),
+    directory: worktree,
+    request,
+    pending: [{ id: request.id }],
+  })
+
+  const cleanup = await plugin.setup(ctx)
+  await delay(80)
+  await cleanup?.()
+
+  assert.equal(replies.length, 1, "the main project and a wildcard resource are covered")
 })
 
 test("a malformed permission event is dropped instead of rejecting", async () => {
