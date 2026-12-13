@@ -1,4 +1,4 @@
-import { existsSync, realpathSync } from "node:fs"
+import { existsSync, readFileSync, realpathSync } from "node:fs"
 import { basename, dirname, isAbsolute, join, resolve } from "node:path"
 
 /**
@@ -234,35 +234,92 @@ export type Root = {
   label: string
 }
 
-export function allowedRoots(cwd: string, config: Config): Root[] {
-  const roots: Root[] = []
+/**
+ * Folders whose contents may be touched: the project itself, its sibling work
+ * folder, then the configured extras. Anchored to the project (git) root when
+ * one is known, so a session that already lives inside the work folder still
+ * sees the whole project instead of an imaginary work folder of its own.
+ */
+export function allowedRoots(cwd: string, config: Config, root?: string): Root[] {
+  const anchor = resolve(root ?? cwd)
+  const roots: Root[] = [{ path: anchor, includeSelf: true, label: `project folder ${anchor}` }]
 
   if (config.suffix.length > 0) {
-    const sibling = join(dirname(resolve(cwd)), `${basename(resolve(cwd))}${config.suffix}`)
+    const sibling = join(dirname(anchor), `${basename(anchor)}${config.suffix}`)
     roots.push({ path: sibling, includeSelf: true, label: `work folder ${sibling}` })
   }
 
   for (const folder of config.extraFolders) {
-    roots.push({ path: resolve(cwd, folder), includeSelf: true, label: `extra folder ${folder}` })
+    roots.push({ path: resolve(anchor, folder), includeSelf: true, label: `extra folder ${folder}` })
   }
 
   // Direct access to the configured folder itself stays denied; the agent may
   // create subfolders inside it and work there.
   for (const folder of config.createAndUse) {
-    roots.push({ path: resolve(cwd, folder), includeSelf: false, label: `create-and-use folder ${folder}` })
+    roots.push({ path: resolve(anchor, folder), includeSelf: false, label: `create-and-use folder ${folder}` })
   }
 
   return roots
 }
 
-export function isGitRepository(cwd: string, exists: (path: string) => boolean = existsSync): boolean {
+/** Filesystem reads the repository walk needs; injectable so tests stay pure. */
+export type RepoProbe = {
+  exists: (path: string) => boolean
+  read: (path: string) => string
+}
+
+const REAL_PROBE: RepoProbe = {
+  exists: (path) => existsSync(path),
+  read: (path) => readFileSync(path, "utf8"),
+}
+
+/** Nearest ancestor (or `cwd` itself) that holds a `.git` file or folder. */
+export function gitEntry(cwd: string, probe: RepoProbe = REAL_PROBE): string | undefined {
   let directory = resolve(cwd)
   for (;;) {
-    if (exists(join(directory, ".git"))) return true
+    const candidate = join(directory, ".git")
+    if (probe.exists(candidate)) return candidate
     const parent = dirname(directory)
-    if (parent === directory) return false
+    if (parent === directory) return undefined
     directory = parent
   }
+}
+
+const GITDIR_POINTER = /^gitdir:\s*(.+)$/i
+
+/**
+ * Root of the project a session folder belongs to. A plain repository is the
+ * folder holding `.git`. A linked worktree (`.git` is a file pointing at
+ * `<repo>/.git/worktrees/<name>`) reports the main repository instead, so a
+ * session started inside one of its worktrees still recognises the project.
+ */
+export function projectRoot(cwd: string, probe: RepoProbe = REAL_PROBE): string | undefined {
+  const entry = gitEntry(cwd, probe)
+  if (!entry) return undefined
+  const checkout = dirname(entry)
+
+  let text: string
+  try {
+    text = probe.read(entry)
+  } catch {
+    return checkout // a `.git` folder, so this checkout is the project
+  }
+
+  const match = GITDIR_POINTER.exec(text.trim())
+  if (!match) return checkout
+
+  // Walk out of `<repo>/.git/worktrees/<name>` to the repository it belongs to.
+  let admin = resolve(checkout, match[1]!.trim())
+  for (;;) {
+    if (basename(admin).toLowerCase() === ".git") return dirname(admin)
+    const parent = dirname(admin)
+    if (parent === admin) return checkout
+    admin = parent
+  }
+}
+
+export function isGitRepository(cwd: string, probe: RepoProbe = REAL_PROBE): boolean {
+  return projectRoot(cwd, probe) !== undefined
 }
 
 /**
@@ -272,6 +329,8 @@ export function isGitRepository(cwd: string, exists: (path: string) => boolean =
 export function evaluate(input: {
   cwd: string
   isGitRepo: boolean
+  /** Project root, when known; allowed folders are anchored to it. */
+  projectRoot?: string
   config: Config
   request: PermissionRequest
 }): Verdict {
@@ -288,7 +347,7 @@ export function evaluate(input: {
     return { allow: false, reason: `${cwd} is not a git repository` }
   }
 
-  const roots = allowedRoots(cwd, config)
+  const roots = allowedRoots(cwd, config, input.projectRoot)
   if (roots.length === 0) {
     return { allow: false, reason: "no folders are allowlisted" }
   }
@@ -299,6 +358,9 @@ export function evaluate(input: {
       outside.push(resource)
       continue
     }
+    // A resource with no literal prefix (`*`, `**`, `{a,b}`) carries no path of
+    // its own, so it is judged against the session folder. Inside the project
+    // that is covered by the project root; outside it stays with the user.
     const prefix = staticPrefix(resource)
     const target = isAbsolute(prefix) ? prefix : join(cwd, prefix)
     const root = roots.find((candidate) => isInside(target, candidate.path, candidate.includeSelf))
@@ -390,8 +452,8 @@ export function inactiveNotice(input: {
     "To turn it on, copy the example config and edit it:",
     `${INDENT}${copy}`,
     "",
-    "The stock config only allows the project's sibling work folder",
-    "(`../<project>-wt`) in git repositories, and leaves every other prompt",
-    "alone. Read the comments in the file before adding folders.",
+    "The stock config only allows the project and its sibling work folder",
+    "(`<project>` and `../<project>-wt`) in git repositories, and leaves every",
+    "other prompt alone. Read the comments in the file before adding folders.",
   ].join("\n")
 }
